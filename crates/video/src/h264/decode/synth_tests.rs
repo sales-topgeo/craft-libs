@@ -818,3 +818,88 @@ fn slice_qp_addition_does_not_overflow() {
         assert!(matches!(&r, Err(crate::h264::decode::Error::Invalid(m)) if m.contains("slice QP")), "slice_qp_delta {qp_delta}: {r:?}");
     }
 }
+
+/// An SPS of a High 4:2:2 / High 10 stream: `chroma_idc` 1 or 2, `bits` luma and chroma bit depth,
+/// output in decoding order.
+fn sps_high(profile: u8, chroma_idc: u32, bits: u32) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.write_bits(u32::from(profile), 8);
+    w.write_bits(0, 8);
+    w.write_bits(30, 8);
+    w.write_ue(0); // sps id
+    w.write_ue(chroma_idc);
+    w.write_ue(bits - 8);
+    w.write_ue(bits - 8);
+    w.write_bit(false); // qpprime_y_zero_transform_bypass_flag
+    w.write_bit(false); // seq_scaling_matrix_present_flag
+    w.write_ue(0); // log2_max_frame_num - 4
+    w.write_ue(2); // pic_order_cnt_type
+    w.write_ue(1); // max_num_ref_frames
+    w.write_bit(false);
+    w.write_ue(MB_W as u32 - 1);
+    w.write_ue(MB_H as u32 - 1);
+    w.write_bit(true); // frame_mbs_only
+    w.write_bit(true); // direct_8x8_inference
+    w.write_bit(false); // cropping
+    w.write_bit(false); // vui
+    w.rbsp_trailing();
+    nal(3, 7, &w.finish())
+}
+
+/// I_PCM macroblocks at 9 and 10 bits in 4:2:2 and 4:2:0, CAVLC and CABAC (libx264 never emits
+/// I_PCM): the picture is exactly the samples written, packed at the bit depth.
+#[test]
+fn pcm_at_high_bit_depths_is_exact() {
+    for (c422, bits, cabac) in [(true, 10, false), (true, 10, true), (false, 10, false), (false, 9, true), (true, 9, false)] {
+        let hc = if c422 { 16 } else { 8 };
+        let n = 256 + 2 * 8 * hc;
+        let mut seed = 0x1234_5678u32 ^ bits;
+        let mut expected = Vec::new();
+        let mut mbs = Vec::new();
+        for _ in 0..NMB {
+            let samples: Vec<u16> = (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed % (1 << bits)) as u16
+                })
+                .collect();
+            let mut w = BitWriter::new();
+            for &v in &samples {
+                w.write_bits(u32::from(v), bits);
+            }
+            mbs.push(Some(w.finish()));
+            expected.push(samples);
+        }
+        let mut stream = sps_high(if c422 { 122 } else { 110 }, if c422 { 2 } else { 1 }, bits);
+        stream.extend(pps(cabac, false));
+        stream.extend(slice_nal(&Pic { idr: true, ref_idc: 3, mbs, ..Pic::default() }, cabac));
+        let mut dec = Decoder::with_threads(1);
+        let mut pics = dec.decode(&stream, 0).expect("decode");
+        pics.extend(dec.flush());
+        assert_eq!(pics.len(), 1);
+        let p = &pics[0];
+        assert_eq!((p.bit_depth, p.chroma_422), (bits as u8, c422));
+        let (w, cw) = (MB_W * 16, MB_W * 8);
+        for (i, samples) in expected.iter().enumerate() {
+            let (mx, my) = (i % MB_W, i / MB_W);
+            for y in 0..16 {
+                assert_eq!(
+                    p.y16[(my * 16 + y) * w + mx * 16..][..16],
+                    samples[y * 16..][..16],
+                    "luma, MB {i} line {y} ({bits} bits, 4:2:2 {c422}, cabac {cabac})"
+                );
+            }
+            for (c, plane) in [&p.cb16, &p.cr16].into_iter().enumerate() {
+                for y in 0..hc {
+                    assert_eq!(
+                        plane[(my * hc + y) * cw + mx * 8..][..8],
+                        samples[256 + c * 8 * hc + y * 8..][..8],
+                        "chroma {c}, MB {i} line {y} ({bits} bits, 4:2:2 {c422}, cabac {cabac})"
+                    );
+                }
+            }
+        }
+    }
+}
