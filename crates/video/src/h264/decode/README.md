@@ -19,19 +19,22 @@ oracles and fixture generators.
 - Slice header: all fields incl. reference list modification, prediction weight table and
   decoded reference picture marking. POC types 0, 1, 2. `frame_num` gap handling ("non-existing"
   frames).
-- Entropy coding: CAVLC and CABAC (all syntax elements needed for frame coding, 4:2:0).
+- Entropy coding: CAVLC and CABAC (all syntax elements needed for frame coding, 4:2:0 and 4:2:2).
+- Formats: progressive 4:2:0 and 4:2:2 (High 4:2:2, High 4:2:2 Intra) at 8 to 10 bits (High 10, High 10 Intra),
+  luma and chroma at the same depth.
 - Macroblocks: I (Intra 4x4 / 8x8 / 16x16, I_PCM), P (all partitions, P_8x8ref0, P_Skip),
   B (all partitions and sub-partitions, B_Skip, B_Direct_16x16, B_Direct_8x8), spatial and temporal
   direct prediction with/without `direct_8x8_inference`, constrained intra prediction.
-- Transforms / quantisation: 4x4, 8x8, Intra16x16 DC Hadamard, 2x2 chroma DC; flat and custom
-  scaling matrices (SPS and PPS level).
+- Transforms / quantisation: 4x4, 8x8, Intra16x16 DC Hadamard, 2x2 chroma DC (4:2:0) and 2x4 chroma DC with
+  QP'c + 3 (4:2:2), QpBdOffset; flat and custom scaling matrices (SPS and PPS level).
 - Inter prediction: quarter-sample 6-tap luma, eighth-sample chroma, explicit and implicit weighted
   prediction, multiple reference frames, long-term references.
 - DPB: sliding window, all MMCOs (1-6), IDR / `no_output_of_prior_pics`, bumping with DPB size from
   the level (or VUI `max_dec_frame_buffering`) and `max_num_reorder_frames`.
 - Deblocking filter: full bS derivation, `disable_deblocking_filter_idc` 0/1/2, slice offsets,
   8x8-transform edges.
-- Output: cropped 8-bit planar 4:2:0 pictures in output order with the caller's `pts`, POC, key
+- Output: cropped planar pictures (`y` / `u` / `v` at 8 bits, `y16` / `cb16` / `cr16` at 9 and 10 bits; `bit_depth`,
+  `chroma_422`) in output order with the caller's `pts`, POC, key
   flag, VUI colour description (range, primaries, transfer, matrix) and sample aspect ratio.
 - Frame-level multithreading (see below).
 - Draft mode for reduced-resolution playback (off by default): non-reference pictures skip the
@@ -109,7 +112,8 @@ starts no picture.
 ## Tests
 
 `cargo test -p craft-video --features h264-decode,threads` (fixtures are generated on first use into `target/fixtures/h264/`
-with ffmpeg + libx264; tests print a message and skip when `/opt/homebrew/bin/ffmpeg` is absent).
+with ffmpeg + libx264; tests print a message and skip when ffmpeg is absent, found through `CRAFT_MEDIA_FFMPEG`, `PATH` or
+  the usual install directories).
 
 - Unit tests: CAVLC tables (prefix-freeness / Kraft sums, spec-style residual example), CABAC engine
   (context init formula, round trip against an encoder model), intra predictors with hand-computed
@@ -131,6 +135,10 @@ with ffmpeg + libx264; tests print a message and skip when `/opt/homebrew/bin/ff
 - Vectorised kernels against their straightforward forms on random input: the deblocking edge
   filter against the per-line filter, the 4x4 / 8x8 inverse transforms against the per-column
   formulation.
+
+`tests/it/h264_decode/high_formats.rs` adds the High 10 / High 4:2:2 matrix (`hf_*`: 4:2:2 and 4:2:0 at 8 and 10 bits;
+intra, P, B, CAVLC, CABAC, weighted prediction, slices, constrained intra, scaling matrices, low and high QP,
+cropping), compared bit-exact with `ffmpeg -pix_fmt yuv422p10le` etc.
 
 ### Fixture matrix (all bit-exact, single- and multi-threaded)
 
@@ -216,21 +224,29 @@ file; `H264_BENCH_ITERS=n` (and `H264_THREADS=t`, `H264_DRAFT=1`) turns it into 
 
 - Interlaced coding (field pictures, PAFF, MBAFF): streams with `frame_mbs_only_flag = 0` return
   `Error::Unsupported`.
-- Only 8-bit 4:2:0. High 10 / 4:2:2 / 4:4:4 / monochrome and lossless
-  (`qpprime_y_zero_transform_bypass`) return `Error::Unsupported`.
+- Only 4:2:0 and 4:2:2 at equal luma and chroma depths of 8 to 10 bits. 4:4:4, monochrome, separate colour
+  planes, bit depths above 10 and lossless (`qpprime_y_zero_transform_bypass`) return `Error::Unsupported`.
 - FMO (slice groups), SP/SI slices, data partitioning (Extended profile), MVC/SVC NAL units.
 - Error concealment is minimal: undecodable slices leave the prediction/previous content; missing
   references are replaced by other references.
 - No SIMD intrinsics (the hot loops are written to auto-vectorise); CABAC residual decoding is
   inherently serial and now dominates.
 
-### Extending to High 10 and 4:2:2
+### High 10 and 4:2:2 design
 
-The chroma format and bit depth are isolated behind `Sps::check_supported`. The parts that are
-format-specific today: `Planes`/`FrameRow` sample type (`u8`; a `u16` variant or a generic sample
-type is needed for bit depths > 8, together with `Clip1` ranges, `QpBdOffset` in the QP
-derivations and the scaled tC0/alpha/beta in deblocking), chroma block geometry (`MbWidthC` /
-`MbHeightC` = 8x8 in `slicedec`, `intra::pred_chroma`, the chroma DC transform and the CABAC/CAVLC
-chroma DC parsing — the 2x4 total_zeros tables and ctxBlockCat 3 `NumC8x8` handling are already in
-place), chroma motion-vector vertical scaling and the chroma deblocking edges (4:2:2 has four
-horizontal chroma edges).
+The format is isolated behind `Sps::check_supported` and the `Format` (bit depth, chroma format) of each
+frame. The macroblock reconstruction (`slicedec`, `intra`, `inter`, `deblock`, `transform`) is generic over the
+sample type `Sample` (`u8` for 8-bit pictures, `u16` above), so every format gets its own optimised copy and the
+8-bit 4:2:0 path has no per-sample branches. Finished rows are shared between pictures as type-erased `Rows`.
+Chroma geometry is a runtime value (`Format::mb_hc`, 8 or 16 lines per macroblock); the 6-tap interpolation
+keeps 16-bit accumulators at 8 bits and 32-bit ones above (`interp_impl!` in `inter.rs`).
+
+- QP: `QpBdOffset` is added for scaling (`QP'Y`, `QP'c`); `MbState::qp` and `qpc` hold QPY and QPc without
+  it (deblocking), so they can be negative. `mb_qp_delta` wraps modulo 52 + QpBdOffset.
+- 4:2:2 chroma: 8 chroma 4x4 blocks per component (two wide, raster order), chroma DC levels `c = [[0, 2], [1,
+  5], [3, 6], [4, 7]]` through the 2x4 transform with `QP'c + 3`, 8x16 chroma intra prediction (plane with
+  `yCF = 4`), chroma motion vectors in quarter samples vertically, CAVLC `nC = -2` and the 2x4 `total_zeros`
+  tables, CABAC `ctxBlockCat` 3 with `NumC8x8 = 2`.
+- Deblocking: alpha, beta and tC0 scale by `1 << (BitDepth - 8)`; 4:2:2 chroma has four horizontal edges (chroma
+  lines 0, 4, 8, 12 use the bS of luma edges 0 to 3, also under the 8x8 transform) and 16-line vertical edges.
+- Weighted prediction offsets scale by `1 << (BitDepth - 8)`; I_PCM samples are `BitDepth` bits.
