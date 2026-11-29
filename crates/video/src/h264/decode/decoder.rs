@@ -9,7 +9,8 @@
 use crate::h264::decode::dpb::{Dpb, Output, OutputMeta, RefMark};
 use crate::h264::decode::error::{Error, Result, ensure, invalid, unsupported};
 use crate::h264::decode::params::{Pps, Sps};
-use crate::h264::decode::picture::{Frame, FrameRef, MbKind, MbState, Planes, RefPic};
+use crate::h264::decode::picture::{CroppedPlanes, Frame, FrameRef, MbKind, MbState, Planes, RefPic};
+use crate::h264::decode::sample::{Format, Sample};
 use crate::h264::decode::slice::{NalHeader, Poc, PocState, SliceHeader, SliceType, is_new_picture, nal_type};
 use crate::h264::decode::slicedec::{PicState, SliceDecoder};
 use crate::h264::decode::transform::LevelScale;
@@ -81,10 +82,28 @@ pub struct DecodeStats {
 struct Shared {
     error: Mutex<Option<Error>>,
     stats: Mutex<DecodeStats>,
-    /// Recycled picture buffers.
-    pool: Mutex<Vec<PicState>>,
+    /// Recycled picture buffers (8-bit and 16-bit samples).
+    pool8: Mutex<Vec<PicState<u8>>>,
+    pool16: Mutex<Vec<PicState<u16>>>,
     /// Set by [`Decoder::reset`]: jobs still running stop at the next macroblock row.
     cancel: Arc<AtomicBool>,
+}
+
+/// A sample type whose recycled picture buffers live in [`Shared`].
+trait Pooled: Sample {
+    fn pool(shared: &Shared) -> &Mutex<Vec<PicState<Self>>>;
+}
+
+impl Pooled for u8 {
+    fn pool(shared: &Shared) -> &Mutex<Vec<PicState<Self>>> {
+        &shared.pool8
+    }
+}
+
+impl Pooled for u16 {
+    fn pool(shared: &Shared) -> &Mutex<Vec<PicState<Self>>> {
+        &shared.pool16
+    }
 }
 
 /// H.264 decoder.
@@ -211,8 +230,9 @@ impl Decoder {
     /// being decoded stop at their next macroblock row instead of running to the end.
     pub fn reset(&mut self) {
         self.shared.cancel.store(true, Ordering::Relaxed);
-        let pool = self.shared.pool.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
-        self.shared = Arc::new(Shared { pool: Mutex::new(pool), ..Shared::default() });
+        let pool8 = self.shared.pool8.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+        let pool16 = self.shared.pool16.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+        self.shared = Arc::new(Shared { pool8: Mutex::new(pool8), pool16: Mutex::new(pool16), ..Shared::default() });
         self.spss.fill(None);
         self.ppss.fill(None);
         self.nal_length_size = None;
@@ -432,6 +452,9 @@ impl Decoder {
             frame: e.frame.clone(),
             long_term: e.mark == RefMark::Long,
         })?;
+        // A reference of another sample format (a new sequence without an IDR picture) cannot be read.
+        let fmt = sps.format();
+        ensure!(refs.iter().flatten().all(|r| r.frame.fmt == fmt), "reference picture with another sample format");
         if !sh.slice_type.is_intra() {
             ensure!(!refs[0].is_empty(), "no reference pictures available for inter slice");
             if sh.slice_type.is_b() {
@@ -488,7 +511,7 @@ impl Decoder {
             shift_x: u32::from(chroma != 3),
             shift_y: u32::from(chroma == 1),
             chroma_planes: if chroma == 0 { 0 } else { 2 },
-            bytes_per_sample: 1,
+            bytes_per_sample: sps.format().bytes_per_sample(),
         };
         // Pictures already held count at their own size, not the incoming SPS's: after a
         // resolution change, larger pictures of the old size can still be in the DPB or waiting
@@ -519,7 +542,9 @@ impl Decoder {
         // Activate SPS; a resolution change flushes the DPB.
         let changed = match &self.active_sps {
             None => true,
-            Some(a) => a.width() != sps.width() || a.height() != sps.height() || a.max_dpb_frames() != sps.max_dpb_frames(),
+            Some(a) => {
+                a.width() != sps.width() || a.height() != sps.height() || a.max_dpb_frames() != sps.max_dpb_frames() || a.format() != sps.format()
+            }
         };
         if changed && self.active_sps.is_some() {
             let mut outs = Vec::new();
@@ -553,18 +578,7 @@ impl Decoder {
                 let mut make = |_fnum: u32| {
                     let id = *next_id;
                     *next_id += 1;
-                    let planes = match &last {
-                        Some(f) if f.mb_w == mb_w && f.mb_h() == mb_h => {
-                            let mut p = Planes::new(mb_w * 16, mb_h * 16);
-                            let (y, u, v) = f.copy_cropped((0, 0, mb_w * 16, mb_h * 16));
-                            p.y = y;
-                            p.cb = u;
-                            p.cr = v;
-                            p
-                        }
-                        _ => Planes::gray(mb_w * 16, mb_h * 16),
-                    };
-                    (Arc::new(Frame::from_planes(id, 0, &planes)), 0, meta.clone())
+                    (Arc::new(gap_frame(id, (mb_w, mb_h), sps.format(), last.as_deref())), 0, meta.clone())
                 };
                 let mut upd = |fnum: u32| poc_state.update_gap_frame(fnum, sps);
                 self.shared.stats.lock().map(|mut s| s.frame_num_gaps += 1).ok();
@@ -577,7 +591,7 @@ impl Decoder {
         let frame_poc = if sh.has_mmco5() { 0 } else { poc.frame() };
         let id = self.next_id;
         self.next_id += 1;
-        let frame = Arc::new(Frame::new(id, frame_poc, mb_w, mb_h));
+        let frame = Arc::new(Frame::new(id, frame_poc, mb_w, mb_h, sps.format()));
         self.pending = Some(PendingPic { frame, sps: sps.clone(), first: sh.clone(), poc, pts, key: sh.idr, slices: Vec::new() });
         Ok(())
     }
@@ -638,13 +652,42 @@ impl Decoder {
     }
 }
 
+/// A frame for an inferred "non-existing" picture: a copy of `last` when it has the same size and
+/// format, gray otherwise.
+fn gap_frame(id: u32, (mb_w, mb_h): (usize, usize), fmt: Format, last: Option<&Frame>) -> Frame {
+    let crop = (0, 0, mb_w * 16, mb_h * 16);
+    let copy = last.filter(|f| f.mb_w == mb_w && f.mb_h() == mb_h && f.fmt == fmt).map(|f| f.copy_cropped(crop));
+    match copy {
+        Some(CroppedPlanes::U8 { y, u, v }) => {
+            let mut p = Planes::<u8>::new(mb_w * 16, mb_h * 16, fmt);
+            (p.y, p.cb, p.cr) = (y, u, v);
+            Frame::from_planes(id, 0, &p, fmt)
+        }
+        Some(CroppedPlanes::U16 { y, u, v }) => {
+            let mut p = Planes::<u16>::new(mb_w * 16, mb_h * 16, fmt);
+            (p.y, p.cb, p.cr) = (y, u, v);
+            Frame::from_planes(id, 0, &p, fmt)
+        }
+        None if fmt.bits > 8 => Frame::from_planes(id, 0, &Planes::<u16>::gray(mb_w * 16, mb_h * 16, fmt), fmt),
+        None => Frame::from_planes(id, 0, &Planes::<u8>::gray(mb_w * 16, mb_h * 16, fmt), fmt),
+    }
+}
+
 /// Decode all slices of one picture and publish its rows.
 fn run_job(frame: FrameRef, slices: Vec<SliceJob>, shared: &Shared, draft: bool) {
+    if frame.fmt.bits > 8 {
+        run_job_as::<u16>(frame, slices, shared, draft);
+    } else {
+        run_job_as::<u8>(frame, slices, shared, draft);
+    }
+}
+
+fn run_job_as<S: Pooled>(frame: FrameRef, slices: Vec<SliceJob>, shared: &Shared, draft: bool) {
     // The picture state is set up inside the guard too: a panic there must not escape the job.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let reuse = shared.pool.lock().ok().and_then(|mut p| p.pop());
+        let reuse = S::pool(shared).lock().ok().and_then(|mut p| p.pop());
         let mut pic = match reuse {
-            Some(mut p) if p.mb_w == frame.mb_w && p.mb_h == frame.mb_h() => {
+            Some(mut p) if p.mb_w == frame.mb_w && p.mb_h == frame.mb_h() && p.fmt == frame.fmt => {
                 p.reset(frame.clone());
                 p
             }
@@ -672,7 +715,7 @@ fn run_job(frame: FrameRef, slices: Vec<SliceJob>, shared: &Shared, draft: bool)
         Ok((pic, err)) => (Some(pic), err),
         Err(_) => {
             // Make sure readers never block on this frame.
-            let fallback = Planes::gray(frame.width, frame.height);
+            let fallback = Planes::<S>::gray(frame.width, frame.height, frame.fmt);
             let blank = vec![MbState::default(); frame.mb_w * frame.mb_h()];
             for r in 0..frame.mb_h() {
                 if !frame.is_published(r) {
@@ -705,14 +748,14 @@ fn run_job(frame: FrameRef, slices: Vec<SliceJob>, shared: &Shared, draft: bool)
     if let (Some(e), Ok(mut slot)) = (err, shared.error.lock()) {
         slot.get_or_insert(e);
     }
-    if let (Some(pic), Ok(mut p)) = (pic, shared.pool.lock())
+    if let (Some(pic), Ok(mut p)) = (pic, S::pool(shared).lock())
         && p.len() < 4
     {
         p.push(pic);
     }
 }
 
-fn decode_slice(s: &SliceJob, pic: &mut PicState) -> Result<()> {
+fn decode_slice<S: Sample>(s: &SliceJob, pic: &mut PicState<S>) -> Result<()> {
     let mut sd = SliceDecoder::new(&s.sh, &s.pps, &s.sps, pic, &s.refs, &s.ls)?;
     if s.pps.entropy_coding_mode {
         sd.decode_cabac(&s.rbsp)
@@ -741,8 +784,12 @@ fn output_meta(sps: &Sps, pts: i64, key: bool) -> OutputMeta {
 fn make_picture(o: &Output<FrameRef>) -> Picture {
     let (cx, cy, cw, ch) = o.meta.crop;
     let (cx, cy, cw, ch) = (cx as usize, cy as usize, cw as usize, ch as usize);
-    let (y, u, v) = o.frame.copy_cropped((cx, cy, cw, ch));
-    let (ccw, cch) = (cw.div_ceil(2), ch.div_ceil(2));
+    let fmt = o.frame.fmt;
+    let (ccw, cch) = (cw.div_ceil(2), if fmt.c422 { ch } else { ch.div_ceil(2) });
+    let ((y, u, v), (y16, cb16, cr16)) = match o.frame.copy_cropped((cx, cy, cw, ch)) {
+        CroppedPlanes::U8 { y, u, v } => ((y, u, v), Default::default()),
+        CroppedPlanes::U16 { y, u, v } => (Default::default(), (y, u, v)),
+    };
     Picture {
         width: cw as u32,
         height: ch as u32,
@@ -751,6 +798,11 @@ fn make_picture(o: &Output<FrameRef>) -> Picture {
         y,
         u,
         v,
+        bit_depth: fmt.bits as u8,
+        chroma_422: fmt.c422,
+        y16,
+        cb16,
+        cr16,
         y_stride: cw,
         uv_stride: ccw,
         pts: o.meta.pts,

@@ -5,6 +5,7 @@ use crate::h264::decode::cabac::Cabac;
 use crate::h264::decode::error::{Result, ensure, invalid};
 use crate::h264::decode::mbtypes::{MbTypeInfo, Part, SubMbInfo, b_mb_type, b_sub_mb_type, intra_mb_type, p_mb_type, p_sub_mb_type};
 use crate::h264::decode::picture::MbKind;
+use crate::h264::decode::sample::Sample;
 use crate::h264::decode::slice::SliceType;
 use crate::h264::decode::slicedec::{MbCur, SliceDecoder};
 use crate::h264::decode::tables::{ZIGZAG4, ZIGZAG8};
@@ -32,13 +33,15 @@ const IDENT_CTX: [u8; 64] = {
     }
     t
 };
-/// ctxIdxInc = Min(levelListIdx / NumC8x8, 2) for 4:2:0 chroma DC (ctxBlockCat 3).
+/// ctxIdxInc = Min(levelListIdx / NumC8x8, 2) for 4:2:0 chroma DC (ctxBlockCat 3, NumC8x8 = 1).
 const CHROMA_DC_CTX: [u8; 4] = [0, 1, 2, 2];
+/// The same for 4:2:2 chroma DC (NumC8x8 = 2).
+const CHROMA_DC_CTX_422: [u8; 8] = [0, 0, 1, 1, 2, 2, 2, 2];
 
 /// Table 9-40 ctxIdxBlockCatOffset for ctxBlockCat 0..=5: (coded_block_flag, significant/last, abs level).
 const CAT_OFFSET: [(usize, usize, usize); 6] = [(0, 0, 0), (4, 15, 10), (8, 29, 20), (12, 44, 30), (16, 47, 39), (0, 0, 0)];
 
-impl SliceDecoder<'_> {
+impl<S: Sample> SliceDecoder<'_, S> {
     /// Decode slice_data() with CABAC. `rbsp` is the whole slice RBSP.
     pub fn decode_cabac(&mut self, rbsp: &[u8]) -> Result<()> {
         let start = self.sh.header_bits.div_ceil(8) * 8;
@@ -374,21 +377,28 @@ impl SliceDecoder<'_> {
         let n = if bx < 0 { self.nb[0] } else { self.nb[1] };
         let Some(m) = n else { return intra_cur as usize };
         let st = &self.pic.mbs[m];
-        let (x, y) = if bx < 0 { (1, by as usize) } else { (bx as usize, 1) };
+        let last_row = self.fmt.mb_hc() / 4 - 1;
+        let (x, y) = if bx < 0 { (1, by as usize) } else { (bx as usize, last_row) };
         (st.nnz_c[comp][y * 2 + x] != 0) as usize
     }
 
     /// residual_block_cabac for ctxBlockCat `CAT` (0..=5). Each non-zero coefficient is passed to
     /// `put` as (index in the coefficient list, level); the others are zero. `cbf_inc` is the
     /// coded_block_flag ctxIdxInc (ignored for cat 5). Returns the number of non-zero coefficients.
-    fn residual_block_cabac<const CAT: usize>(c: &mut Cabac, cbf_inc: usize, mut put: impl FnMut(usize, i32)) -> u8 {
+    fn residual_block_cabac<const CAT: usize>(c: &mut Cabac, cbf_inc: usize, put: impl FnMut(usize, i32)) -> u8 {
+        Self::residual_block_core::<CAT>(c, cbf_inc, 0, put)
+    }
+
+    /// `residual_block_cabac` with `dc_len` (4 * NumC8x8) given for ctxBlockCat 3, 0 = the default.
+    fn residual_block_core<const CAT: usize>(c: &mut Cabac, cbf_inc: usize, dc_len: usize, mut put: impl FnMut(usize, i32)) -> u8 {
         if CAT != 5 && c.decode_decision(85 + CAT_OFFSET[CAT].0 + cbf_inc) == 0 {
             return 0;
         }
-        let max_num = [16, 15, 16, 4, 15, 64][CAT];
+        let max_num = if dc_len != 0 { dc_len } else { [16, 15, 16, 4, 15, 64][CAT] };
         let (sig_base, last_base, abs_base) =
             if CAT == 5 { (402, 417, 426) } else { (105 + CAT_OFFSET[CAT].1, 166 + CAT_OFFSET[CAT].1, 227 + CAT_OFFSET[CAT].2) };
         let (sig_tab, last_tab): (&[u8], &[u8]) = match CAT {
+            3 if max_num == 8 => (&CHROMA_DC_CTX_422, &CHROMA_DC_CTX_422),
             3 => (&CHROMA_DC_CTX, &CHROMA_DC_CTX),
             5 => (&SIG8_FRAME, &LAST8),
             _ => (&IDENT_CTX, &IDENT_CTX),
@@ -512,16 +522,24 @@ impl SliceDecoder<'_> {
             for comp in 0..2 {
                 let bit = 1 + comp as u8;
                 let inc = self.cbf_dc_cond(self.nb[0], bit, intra) + 2 * self.cbf_dc_cond(self.nb[1], bit, intra);
-                let mut lv = [0i32; 4];
-                if Self::residual_block_cabac::<3>(c, inc, |k, v| lv[k] = v) > 0 {
-                    self.mb_mut().cbf_dc |= 1 << bit;
-                    self.put_chroma_dc(comp, &lv);
+                if self.fmt.c422 {
+                    let mut lv = [0i32; 8];
+                    if Self::residual_block_core::<3>(c, inc, 8, |k, v| lv[k] = v) > 0 {
+                        self.mb_mut().cbf_dc |= 1 << bit;
+                        self.put_chroma_dc_422(comp, &lv);
+                    }
+                } else {
+                    let mut lv = [0i32; 4];
+                    if Self::residual_block_cabac::<3>(c, inc, |k, v| lv[k] = v) > 0 {
+                        self.mb_mut().cbf_dc |= 1 << bit;
+                        self.put_chroma_dc(comp, &lv);
+                    }
                 }
             }
         }
         if cbp_c == 2 {
             for comp in 0..2 {
-                for b in 0..4 {
+                for b in 0..if self.fmt.c422 { 8 } else { 4 } {
                     let (bx, by) = ((b & 1) as i32, (b >> 1) as i32);
                     let inc = self.cbf_chroma_ac_cond(comp, bx - 1, by, intra) + 2 * self.cbf_chroma_ac_cond(comp, bx, by - 1, intra);
                     let (blk, ls, dq) = self.chroma_ac_dst(comp, b);
@@ -546,12 +564,8 @@ impl SliceDecoder<'_> {
         if info.kind == MbKind::IPcm {
             // pcm alignment + samples, then re-initialise the arithmetic decoder
             let pos = c.bit_pos().div_ceil(8);
-            let data = c.data();
-            ensure!(data.len() >= pos + 384, "truncated I_PCM macroblock");
-            let Some(&samples) = data.get(pos..).and_then(|d| d.first_chunk::<384>()) else {
-                return invalid("truncated I_PCM macroblock");
-            };
-            c.set_bit_pos((pos + 384) * 8);
+            let (samples, bytes) = self.read_pcm(c.data(), pos)?;
+            c.set_bit_pos((pos + bytes) * 8);
             c.init_engine()?;
             self.finish_pcm();
             self.write_pcm(&samples);

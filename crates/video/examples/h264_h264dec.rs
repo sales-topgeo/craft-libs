@@ -38,6 +38,11 @@ fn main() {
                 o.write_all(&p.y).unwrap();
                 o.write_all(&p.u).unwrap();
                 o.write_all(&p.v).unwrap();
+                for plane in [&p.y16, &p.cb16, &p.cr16] {
+                    for s in plane {
+                        o.write_all(&s.to_le_bytes()).unwrap();
+                    }
+                }
             }
         }
     };

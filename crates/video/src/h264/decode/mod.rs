@@ -1,6 +1,6 @@
 //! Clean-room pure-Rust H.264 / AVC decoder, implemented from ITU-T Rec. H.264 (ISO/IEC 14496-10).
 //!
-//! Supported: progressive (frame) coding, 8-bit 4:2:0, Baseline / Main / High profiles — CAVLC and CABAC,
+//! Supported: progressive (frame) coding, 4:2:0 and 4:2:2 at 8 to 10 bits, Baseline / Main / High / High 10 / High 4:2:2 profiles — CAVLC and CABAC,
 //! I/P/B slices, 8x8 transform, custom scaling matrices, weighted prediction, spatial/temporal direct,
 //! multiple slices, long-term references and all MMCOs, deblocking.
 //!
@@ -34,6 +34,7 @@ mod mbtypes;
 pub mod params;
 mod picture;
 pub use picture::set_plane_allocator;
+mod sample;
 pub mod slice;
 mod slicedec;
 #[cfg(test)]
@@ -54,7 +55,10 @@ pub struct ColorInfo {
     pub matrix: u8,
 }
 
-/// A decoded, cropped picture in 8-bit planar 4:2:0.
+/// A decoded, cropped picture in planar 4:2:0 or 4:2:2.
+///
+/// At 8 bits the samples are in `y` / `u` / `v` (and the 16-bit planes are empty); at 9 and 10
+/// bits they are in `y16` / `cb16` / `cr16` (and the 8-bit planes are empty).
 #[derive(Clone, Debug)]
 pub struct Picture {
     /// Cropped luma width.
@@ -66,6 +70,14 @@ pub struct Picture {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    /// Bits per sample (luma and chroma): 8, 9 or 10.
+    pub bit_depth: u8,
+    /// 4:2:2 (the chroma planes are as tall as the luma plane) instead of 4:2:0.
+    pub chroma_422: bool,
+    pub y16: Vec<u16>,
+    pub cb16: Vec<u16>,
+    pub cr16: Vec<u16>,
+    /// Row strides in samples.
     pub y_stride: usize,
     pub uv_stride: usize,
     /// Presentation timestamp passed to [`Decoder::decode`] with the access unit of this picture.
