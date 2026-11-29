@@ -190,12 +190,13 @@ impl RateControl {
             }
             RcKind::Crf(c) => {
                 let c = *c as f64;
-                return (c + match t {
+                // Without a VBV this is the final QP; with one (capped CRF) the check below may raise it.
+                (c + match t {
                     SliceType::I => -2.0,
                     SliceType::P => 0.0,
                     SliceType::B => 1.5,
                 })
-                .clamp(self.qp_min, 51.0);
+                .clamp(self.qp_min, 51.0)
             }
             RcKind::Abr { kbps } => {
                 let bpf = *kbps as f64 * 1000.0 / self.fps;
@@ -242,7 +243,7 @@ impl RateControl {
                 qscale2qp(q)
             }
         };
-        let mut qp = qp.clamp(1.0, 51.0);
+        let mut qp = if matches!(self.kind, RcKind::Crf(_)) { qp } else { qp.clamp(1.0, 51.0) };
         // VBV: make sure the predicted frame size fits in the buffer.
         if self.vbv_size > 0.0 {
             let fill = self.vbv_fill;

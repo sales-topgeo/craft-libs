@@ -105,6 +105,10 @@ pub enum Preset {
 pub enum RateControl {
     /// Constant quality; roughly the QP of P frames (0–51, lower is better).
     Crf(f32),
+    /// Constant quality like [`RateControl::Crf`], with a peak-rate cap: a VBV (a leaky bucket filled at
+    /// `max_kbps`, of `buffer_kbits`, one second (`max_kbps`) by default) raises the QP only when a frame
+    /// would overflow the buffer. Easy content costs what its quality costs; hard content stays under the cap.
+    CappedCrf { crf: f32, max_kbps: u32, buffer_kbits: Option<u32> },
     /// Constant bitrate target (1-pass ABR with a 1-second VBV at `kbps`).
     Cbr { kbps: u32 },
     /// Variable bitrate: average `target_kbps`, VBV-limited to `max_kbps`. Use [`Pass`] for 2-pass.
@@ -381,6 +385,11 @@ impl<P: Pixel> Core<P> {
         let rate = match c.rate {
             RateControl::Qp(q) => format!("rc=cqp qp={q}"),
             RateControl::Crf(f) => format!("rc=crf crf={:.1}", f.clamp(-(self.depth.qp_offset as f32), 51.0)),
+            RateControl::CappedCrf { crf, max_kbps, buffer_kbits } => format!(
+                "rc=crf crf={:.1} vbv_maxrate={max_kbps} vbv_bufsize={}",
+                crf.clamp(-(self.depth.qp_offset as f32), 51.0),
+                buffer_kbits.unwrap_or(max_kbps)
+            ),
             RateControl::Cbr { kbps } => format!("rc=cbr bitrate={kbps}"),
             RateControl::Vbr { target_kbps, max_kbps } => format!("rc=vbr bitrate={target_kbps} vbv_maxrate={max_kbps}"),
         };
@@ -537,6 +546,15 @@ impl<P: Pixel> Core<P> {
             RateControl::Crf(crf) if !crf.is_finite() => {
                 return Err(Error::InvalidConfig("CRF must be finite".into()));
             }
+            RateControl::CappedCrf { crf, .. } if !crf.is_finite() => {
+                return Err(Error::InvalidConfig("CRF must be finite".into()));
+            }
+            RateControl::CappedCrf { max_kbps: 0, .. } => {
+                return Err(Error::InvalidConfig("maximum bitrate must be non-zero".into()));
+            }
+            RateControl::CappedCrf { buffer_kbits: Some(0), .. } => {
+                return Err(Error::InvalidConfig("VBV buffer size must be non-zero".into()));
+            }
             RateControl::Cbr { kbps: 0 } => {
                 return Err(Error::InvalidConfig("bitrate must be non-zero".into()));
             }
@@ -551,6 +569,10 @@ impl<P: Pixel> Core<P> {
         let (kbps_for_level, rc_kind, vbv) = match (&cfg.rate, &cfg.pass) {
             (RateControl::Qp(q), _) => (None, RcKind::Qp((*q).min(51)), (None, None)),
             (RateControl::Crf(c), _) => (Some(crf_level_kbps(*c, qp_min, mbw, mbh, fps)), RcKind::Crf(c.clamp(qp_min, 51.0)), (None, None)),
+            // the bucket bounds the rate, so the level needs `max_kbps`, not the CRF estimate
+            (RateControl::CappedCrf { crf, max_kbps, buffer_kbits }, _) => {
+                (Some(*max_kbps), RcKind::Crf(crf.clamp(qp_min, 51.0)), (Some(*max_kbps), Some(buffer_kbits.unwrap_or(*max_kbps))))
+            }
             (RateControl::Cbr { kbps }, Pass::Second(st)) => {
                 (Some(*kbps), ratecontrol::RateControl::plan_two_pass(st, *kbps), (Some(*kbps), Some(*kbps)))
             }

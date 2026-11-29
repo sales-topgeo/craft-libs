@@ -13,7 +13,7 @@ use craft_video::h264::{Encoder, EncoderConfig, PacketFormat, Preset, Profile, R
 let mut cfg = EncoderConfig::new(1920, 1080, 30000, 1001);
 cfg.profile = Profile::High;
 cfg.preset = Preset::Balanced;              // Speed / Balanced / Quality
-cfg.rate = RateControl::Crf(20.0);          // Crf(f32) | Cbr { kbps } | Vbr { target_kbps, max_kbps } | Qp(u8)
+cfg.rate = RateControl::Crf(20.0);          // Crf(f32) | CappedCrf { crf, max_kbps, buffer_kbits } | Cbr { kbps } | Vbr { target_kbps, max_kbps } | Qp(u8)
 cfg.bframes = 2;                            // 0..=3
 cfg.keyint = 250;
 cfg.format = PacketFormat::LengthPrefixed;  // MP4 samples; or AnnexB (default) for .h264
@@ -56,7 +56,7 @@ for p in enc.flush() { /* ... */ }
 | Entropy | CABAC (all I and cabac_init_idc 0 context tables, verified against the spec text) and CAVLC (all coeff_token/total_zeros/run_before tables, level escapes) |
 | Loop filter | normative deblocking (bS 0–4 incl. bi-predicted rules, 8x8-transform edges, chroma QP mapping) in the reconstruction loop |
 | Mode decision | SATD + λ·bits for Speed/Balanced; Quality adds RD-lite (SSD + λ·CABAC-estimated bits) between the best intra/inter/skip candidates |
-| Rate control | `Qp`, `Crf` (constant quality with I/P/B offsets), 1-pass ABR with complexity model + VBV (`Cbr`, 1-pass `Vbr`), closed-loop 2-pass VBR; variance adaptive quantisation (`aq_strength`), lookahead scene-cut IDR insertion |
+| Rate control | `Qp`, `Crf` (constant quality with I/P/B offsets), `CappedCrf` (Crf plus a VBV peak-rate cap), 1-pass ABR with complexity model + VBV (`Cbr`, 1-pass `Vbr`), closed-loop 2-pass VBR; variance adaptive quantisation (`aq_strength`), lookahead scene-cut IDR insertion |
 | Threading | slice-parallel encoding (MB-row slices, `disable_deblocking_filter_idc = 2` with >1 slice so each slice is also deblocked in parallel), parallel half-sample interpolation and lookahead |
 
 ## Verification
