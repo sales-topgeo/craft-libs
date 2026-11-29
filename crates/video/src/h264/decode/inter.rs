@@ -134,17 +134,16 @@ macro_rules! interp_impl {
             /// Luma interpolation from a prepared window: `src[0]` is the sample at (x - 2, y - 2) and `ss` the
             /// window stride; the window covers (bw + 5) x (bh + 5) samples. `bw` is 4, 8 or 16.
             pub fn mc_luma_win(src: &[$S], ss: usize, blk: McBlock, out: &mut [$S], os: usize) {
-                let McBlock { fx, fy, bw, bh, max } = blk;
-                match bw {
-                    16 => luma_win::<16>(src, ss, fx, fy, bh, max, out, os),
-                    8 => luma_win::<8>(src, ss, fx, fy, bh, max, out, os),
-                    _ => luma_win::<4>(src, ss, fx, fy, bh, max, out, os),
+                match blk.bw {
+                    16 => luma_win::<16>(src, ss, blk, out, os),
+                    8 => luma_win::<8>(src, ss, blk, out, os),
+                    _ => luma_win::<4>(src, ss, blk, out, os),
                 }
             }
 
-            #[allow(clippy::too_many_arguments)]
             #[inline(always)]
-            fn luma_win<const BW: usize>(src: &[$S], ss: usize, fx: u32, fy: u32, bh: usize, max: i32, out: &mut [$S], os: usize) {
+            fn luma_win<const BW: usize>(src: &[$S], ss: usize, blk: McBlock, out: &mut [$S], os: usize) {
+                let McBlock { fx, fy, bh, max, .. } = blk;
                 // window row r (0..bh+5) starts at src[r * ss]; sample G of block (r, c) is at window (r + 2, c + 2)
                 let wrow = |r: usize| &src[r * ss..r * ss + BW + 5];
                 let rows6 = |r: usize, off: usize| [wrow(r), wrow(r + 1), wrow(r + 2), wrow(r + 3), wrow(r + 4), wrow(r + 5)].map(|x| &x[off..]);
@@ -340,18 +339,16 @@ pub enum Weight {
     Weighted { log_wd: i32, w0: i32, w1: i32, o0: i32, o1: i32 },
 }
 
-/// Combine prediction(s) into `dst` (stride `ds`). `p0`/`p1` have stride `ps`. `max` is the largest
-/// sample value.
-#[allow(clippy::too_many_arguments)]
+/// Combine prediction(s) into `dst` (stride `ds`). `p0`/`p1` have stride `ps`. `size` is the block
+/// width, its height and the largest sample value.
 pub fn weighted_store<S: Sample>(
     dst: &mut [S],
     ds: usize,
     p0: Option<&[S]>,
     p1: Option<&[S]>,
     ps: usize,
-    (bw, bh): (usize, usize),
+    (bw, bh, max): (usize, usize, i32),
     w: Weight,
-    max: i32,
 ) {
     // equal weights 1 << logWD with no offset (implicit 32/32) reduce exactly to the rounded average
     let w = match w {
@@ -615,14 +612,70 @@ mod tests {
         }
     }
 
+    /// The 16-bit kernels (32-bit accumulators) give the 8-bit kernels' results on 8-bit data.
+    #[test]
+    fn sixteen_bit_kernels_equal_eight_bit_kernels_on_8_bit_data() {
+        let mut seed = 99u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let win: Vec<u8> = (0..24 * 21).map(|_| next()).collect();
+        let win16: Vec<u16> = win.iter().map(|&v| u16::from(v)).collect();
+        for bw in [4, 8, 16] {
+            for bh in [4, 8, 16] {
+                for fx in 0..4 {
+                    for fy in 0..4 {
+                        let blk = McBlock { fx, fy, bw, bh, max: 255 };
+                        let (mut a, mut b) = ([0u8; 256], [0u16; 256]);
+                        u8_impl::mc_luma_win(&win, 24, blk, &mut a, 16);
+                        u16_impl::mc_luma_win(&win16, 24, blk, &mut b, 16);
+                        assert!(a.iter().zip(&b).all(|(&x, &y)| u16::from(x) == y), "luma {bw}x{bh} frac {fx},{fy}");
+                    }
+                }
+            }
+        }
+        for bw in [2, 4, 8] {
+            for bh in [2, 4, 8, 16] {
+                for fx in 0..8 {
+                    for fy in 0..8 {
+                        let blk = McBlock { fx, fy, bw, bh, max: 255 };
+                        let (mut a, mut b) = ([0u8; 256], [0u16; 256]);
+                        u8_impl::mc_chroma_win(&win, 24, blk, &mut a, 16);
+                        u16_impl::mc_chroma_win(&win16, 24, blk, &mut b, 16);
+                        assert!(a.iter().zip(&b).all(|(&x, &y)| u16::from(x) == y), "chroma {bw}x{bh} frac {fx},{fy}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// At 10 bits the 6-tap result of a constant plane is that constant, and a bright step does
+    /// not wrap the 32-bit accumulator or exceed the sample range.
+    #[test]
+    fn ten_bit_luma_stays_in_range() {
+        let win: Vec<u16> = (0..24 * 21).map(|i| if (i % 24) < 10 { 1023 } else { 0 }).collect();
+        for fx in 0..4 {
+            for fy in 0..4 {
+                let mut out = [0u16; 256];
+                u16_impl::mc_luma_win(&win, 24, McBlock { fx, fy, bw: 8, bh: 8, max: 1023 }, &mut out, 16);
+                assert!(out.iter().all(|&v| v <= 1023), "frac {fx},{fy}");
+            }
+        }
+        let flat = vec![1000u16; 24 * 21];
+        let mut out = [0u16; 256];
+        u16_impl::mc_luma_win(&flat, 24, McBlock { fx: 2, fy: 2, bw: 8, bh: 8, max: 1023 }, &mut out, 16);
+        assert!(out[..8].iter().all(|&v| v == 1000));
+    }
+
     #[test]
     fn weighting() {
         let a = [100u8; 4];
         let b = [50u8; 4];
         let mut d = [0u8; 4];
-        weighted_store(&mut d, 4, Some(&a), Some(&b), 4, (4, 1), Weight::Default, 255);
+        weighted_store(&mut d, 4, Some(&a), Some(&b), 4, (4, 1, 255), Weight::Default);
         assert_eq!(d, [75; 4]);
-        weighted_store(&mut d, 4, Some(&a), None, 4, (4, 1), Weight::Weighted { log_wd: 5, w0: 16, w1: 0, o0: 3, o1: 0 }, 255);
+        weighted_store(&mut d, 4, Some(&a), None, 4, (4, 1, 255), Weight::Weighted { log_wd: 5, w0: 16, w1: 0, o0: 3, o1: 0 });
         assert_eq!(d, [53; 4]);
     }
 
@@ -633,7 +686,7 @@ mod tests {
         for (log_wd, o0, o1) in [(5, 0, 0), (0, 0, 0), (7, 0, 0), (3, 1, -2), (2, -1, 0)] {
             let w0 = 1 << log_wd;
             let mut fast = [0u8; 256];
-            weighted_store(&mut fast, 16, Some(&a), Some(&b), 16, (16, 16), Weight::Weighted { log_wd, w0, w1: w0, o0, o1 }, 255);
+            weighted_store(&mut fast, 16, Some(&a), Some(&b), 16, (16, 16, 255), Weight::Weighted { log_wd, w0, w1: w0, o0, o1 });
             let mut want = [0u8; 256];
             for i in 0..256 {
                 want[i] = clip1(((a[i] as i32 * w0 + b[i] as i32 * w0 + (1 << log_wd)) >> (log_wd + 1)) + ((o0 + o1 + 1) >> 1));

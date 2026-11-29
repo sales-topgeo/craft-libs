@@ -282,8 +282,7 @@ fn predict_block<S: Sample>(
     (px, py): (usize, usize),
     (bw, bh): (usize, usize),
     y: (&mut [S], usize),
-    c: [&mut [S]; 2],
-    cs: usize,
+    (c, cs): ([&mut [S]; 2], usize),
     fmt: Format,
 ) {
     const LW: usize = 24;
@@ -849,8 +848,7 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
                 (px, py),
                 (bw, bh),
                 (&mut planes.y[py * ys + px..], ys),
-                [&mut planes.cb[cy * cs + cx..], &mut planes.cr[cy * cs + cx..]],
-                cs,
+                ([&mut planes.cb[cy * cs + cx..], &mut planes.cr[cy * cs + cx..]], cs),
                 fmt,
             );
             return;
@@ -862,7 +860,7 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
             }
             let Some(rp) = self.refs[l].get(refs[l] as usize) else { continue };
             let [pc0, pc1] = &mut s.pred_c[l];
-            predict_block(&rp.frame, mvs[l], (px, py), (bw, bh), (&mut s.pred[l][..], 16), [&mut pc0[..], &mut pc1[..]], 8, fmt);
+            predict_block(&rp.frame, mvs[l], (px, py), (bw, bh), (&mut s.pred[l][..], 16), ([&mut pc0[..], &mut pc1[..]], 8), fmt);
         }
         inter::weighted_store(
             &mut self.pic.planes.y[py * ys + px..],
@@ -870,16 +868,15 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
             if use0 { Some(&s.pred[0][..]) } else { None },
             if use1 { Some(&s.pred[1][..]) } else { None },
             16,
-            (bw, bh),
+            (bw, bh, max),
             wts[0],
-            max,
         );
         for c in 0..2 {
             let wc = wts[c + 1];
             let a = if use0 { Some(&s.pred_c[0][c][..]) } else { None };
             let b = if use1 { Some(&s.pred_c[1][c][..]) } else { None };
             let plane = if c == 0 { &mut self.pic.planes.cb } else { &mut self.pic.planes.cr };
-            inter::weighted_store(&mut plane[cy * cs + cx..], cs, a, b, 8, (bw / 2, chh), wc, max);
+            inter::weighted_store(&mut plane[cy * cs + cx..], cs, a, b, 8, (bw / 2, chh, max), wc);
         }
     }
 
@@ -1362,6 +1359,72 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
         Ok(if range > 1 { r.read_ue()? } else { !r.read_bit()? as u32 })
     }
 
+    /// The prediction syntax of an inter macroblock that is not B_Direct_16x16: sub-macroblock types,
+    /// reference indices and motion vector differences.
+    fn parse_inter_pred_cavlc(&mut self, r: &mut BitReader, info: MbTypeInfo, n_ref: [u32; 2]) -> Result<()> {
+        let st = self.sh.slice_type;
+        if info.part == Part::P8x8 {
+            for p in 0..4 {
+                let t = r.read_ue()?;
+                let sub = if st.is_b() { b_sub_mb_type(t) } else { p_sub_mb_type(t) };
+                let Some(sub) = sub else { return invalid(format!("sub_mb_type {t} out of range")) };
+                self.cur.sub[p] = sub;
+            }
+            for l in 0..2 {
+                for p in 0..4 {
+                    let sub = self.cur.sub[p];
+                    if sub.direct || sub.pred & (1 << l) == 0 {
+                        continue;
+                    }
+                    self.cur.ref_idx[l][p] = if n_ref[l] > 1 && !info.ref0 { Self::read_te(r, n_ref[l] - 1)? as i8 } else { 0 };
+                }
+            }
+            for l in 0..2 {
+                for p in 0..4 {
+                    let sub = self.cur.sub[p];
+                    if sub.direct || sub.pred & (1 << l) == 0 {
+                        continue;
+                    }
+                    for j in 0..sub.shape.num_parts() {
+                        let x = r.read_se()?;
+                        let y = r.read_se()?;
+                        self.cur.mvd[l][p * 4 + j] = [x as i16, y as i16];
+                    }
+                }
+            }
+        } else {
+            let np = info.part.num_parts();
+            for l in 0..2 {
+                for p in 0..np {
+                    if info.pred[p] & (1 << l) != 0 {
+                        self.cur.ref_idx[l][p] = if n_ref[l] > 1 { Self::read_te(r, n_ref[l] - 1)? as i8 } else { 0 };
+                    }
+                }
+            }
+            for l in 0..2 {
+                for p in 0..np {
+                    if info.pred[p] & (1 << l) != 0 {
+                        let x = r.read_se()?;
+                        let y = r.read_se()?;
+                        self.cur.mvd[l][p * 4] = [x as i16, y as i16];
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The samples of an I_PCM macroblock.
+    fn decode_pcm_cavlc(&mut self, r: &mut BitReader) -> Result<()> {
+        r.byte_align();
+        let pos = r.byte_pos();
+        let (samples, bytes) = self.read_pcm(r.data(), pos)?;
+        r.skip(bytes * 8)?;
+        self.finish_pcm();
+        self.write_pcm(&samples);
+        Ok(())
+    }
+
     /// Parse and reconstruct one macroblock_layer() with CAVLC.
     pub fn decode_mb_cavlc(&mut self, r: &mut BitReader) -> Result<()> {
         let mb_type = r.read_ue()?;
@@ -1386,13 +1449,7 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
         let Some(mut info) = info else { return invalid(format!("mb_type {mb_type} out of range")) };
         self.cur = MbCur { info, ..Default::default() };
         if info.kind == MbKind::IPcm {
-            r.byte_align();
-            let pos = r.byte_pos();
-            let (samples, bytes) = self.read_pcm(r.data(), pos)?;
-            r.skip(bytes * 8)?;
-            self.finish_pcm();
-            self.write_pcm(&samples);
-            return Ok(());
+            return self.decode_pcm_cavlc(r);
         }
         let mut transform_8x8 = false;
         if info.kind == MbKind::I4x4 && self.pps.transform_8x8_mode && r.read_flag()? {
@@ -1420,56 +1477,7 @@ impl<'a, S: Sample> SliceDecoder<'a, S> {
                 self.mb_mut().intra_chroma_mode = m as u8;
             }
             MbKind::BDirect16x16 => {}
-            _ => {
-                if info.part == Part::P8x8 {
-                    for p in 0..4 {
-                        let t = r.read_ue()?;
-                        let sub = if st.is_b() { b_sub_mb_type(t) } else { p_sub_mb_type(t) };
-                        let Some(sub) = sub else { return invalid(format!("sub_mb_type {t} out of range")) };
-                        self.cur.sub[p] = sub;
-                    }
-                    for l in 0..2 {
-                        for p in 0..4 {
-                            let sub = self.cur.sub[p];
-                            if sub.direct || sub.pred & (1 << l) == 0 {
-                                continue;
-                            }
-                            self.cur.ref_idx[l][p] = if n_ref[l] > 1 && !info.ref0 { Self::read_te(r, n_ref[l] - 1)? as i8 } else { 0 };
-                        }
-                    }
-                    for l in 0..2 {
-                        for p in 0..4 {
-                            let sub = self.cur.sub[p];
-                            if sub.direct || sub.pred & (1 << l) == 0 {
-                                continue;
-                            }
-                            for j in 0..sub.shape.num_parts() {
-                                let x = r.read_se()?;
-                                let y = r.read_se()?;
-                                self.cur.mvd[l][p * 4 + j] = [x as i16, y as i16];
-                            }
-                        }
-                    }
-                } else {
-                    let np = info.part.num_parts();
-                    for l in 0..2 {
-                        for p in 0..np {
-                            if info.pred[p] & (1 << l) != 0 {
-                                self.cur.ref_idx[l][p] = if n_ref[l] > 1 { Self::read_te(r, n_ref[l] - 1)? as i8 } else { 0 };
-                            }
-                        }
-                    }
-                    for l in 0..2 {
-                        for p in 0..np {
-                            if info.pred[p] & (1 << l) != 0 {
-                                let x = r.read_se()?;
-                                let y = r.read_se()?;
-                                self.cur.mvd[l][p * 4] = [x as i16, y as i16];
-                            }
-                        }
-                    }
-                }
-            }
+            _ => self.parse_inter_pred_cavlc(r, info, n_ref)?,
         }
         // coded_block_pattern
         let cbp = if info.kind == MbKind::I16x16 {
