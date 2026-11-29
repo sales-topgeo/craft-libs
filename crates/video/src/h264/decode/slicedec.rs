@@ -300,10 +300,23 @@ fn predict_block<S: Sample>(
         ((py / 2) as i32 + (mv[1] as i32 >> 3), bh / 2, (mv[1] & 7) as u32)
     };
     let cw = bw / 2;
+    // The window holds ch + 1 rows of 16: at most 9 for 4:2:0, 17 for 4:2:2. The smaller array
+    // keeps the per-component zeroing short on the 4:2:0 path.
+    let blk = McBlock { fx, fy, bw: cw, bh: ch, max };
+    if fmt.c422 {
+        chroma_inter::<S, { 16 * 17 }>(f, c, (cx, cy), blk, cs);
+    } else {
+        chroma_inter::<S, { 16 * 9 }>(f, c, (cx, cy), blk, cs);
+    }
+}
+
+/// Motion-compensate both chroma components of a block through a window of `L` samples.
+#[inline(always)]
+fn chroma_inter<S: Sample, const L: usize>(f: &Frame, c: [&mut [S]; 2], at: (i32, i32), blk: McBlock, cs: usize) {
     for (comp, out) in c.into_iter().enumerate() {
-        let mut w = [S::default(); 16 * 17];
-        f.chroma_window(comp, (cx, cy), cw + 1, ch + 1, &mut w, 16);
-        S::mc_chroma_win(&w, 16, McBlock { fx, fy, bw: cw, bh: ch, max }, out, cs);
+        let mut w = [S::default(); L];
+        f.chroma_window(comp, at, blk.bw + 1, blk.bh + 1, &mut w, 16);
+        S::mc_chroma_win(&w, 16, blk, out, cs);
     }
 }
 

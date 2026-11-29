@@ -299,12 +299,14 @@ impl Frame {
     #[inline]
     pub fn chroma_window<S: Sample>(&self, c: usize, (x0, y0): (i32, i32), w: usize, h: usize, out: &mut [S], os: usize) {
         let (cw, ch) = (self.cwidth, self.cheight);
-        let hc = self.fmt.mb_hc();
+        // The macroblock chroma height is 8 or 16, a power of two.
+        let shift = self.fmt.mb_hc().trailing_zeros();
+        let mask = self.fmt.mb_hc() - 1;
         for r in 0..h {
             let yy = (y0 + r as i32).clamp(0, ch as i32 - 1) as usize;
-            let row = self.row(yy / hc);
+            let row = self.row(yy >> shift);
             let plane = S::rows(if c == 0 { &row.cb } else { &row.cr });
-            let line = &plane[(yy % hc) * cw..(yy % hc) * cw + cw];
+            let line = &plane[(yy & mask) * cw..(yy & mask) * cw + cw];
             copy_line::<S, 16>(line, x0, &mut out[r * os..], w);
         }
     }

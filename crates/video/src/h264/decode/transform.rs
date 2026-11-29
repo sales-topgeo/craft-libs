@@ -183,7 +183,7 @@ pub fn idct4_add<S: Sample>(d: &[i32; 16], dst: &mut [S], stride: usize, max: i3
 /// `idct4_add` / `idct8_add` when all AC coefficients are zero: every output sample is
 /// `(dc + 32) >> 6`, so the transform reduces to adding that to the `N`x`N` block.
 pub fn idct_dc_add<S: Sample, const N: usize>(dc: i32, dst: &mut [S], stride: usize, max: i32) {
-    let v = (dc + 32) >> 6;
+    let v = (r_clamp::<S>(dc) + 32) >> 6;
     for i in 0..N {
         let Some(line) = dst.get_mut(i * stride..).and_then(|d| d.first_chunk_mut::<N>()) else {
             return;
@@ -262,6 +262,17 @@ mod tests {
                 let p = &mut dst[i * stride + j];
                 *p = (*p as i32 + ((col[i] + 32) >> 6)).clamp(0, 255) as u8;
             }
+        }
+    }
+
+    /// A hostile 4:2:2 chroma DC can be any `i32`; the DC-only path must not overflow.
+    #[test]
+    fn dc_only_add_survives_extreme_dc() {
+        for dc in [i32::MAX - 10, i32::MAX, i32::MIN, i32::MIN + 10] {
+            let mut d8 = [100u8; 64];
+            idct_dc_add::<u8, 8>(dc, &mut d8, 8, 255);
+            let mut d16 = [100u16; 16];
+            idct_dc_add::<u16, 4>(dc, &mut d16, 4, 1023);
         }
     }
 

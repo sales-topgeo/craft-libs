@@ -89,6 +89,20 @@ struct Shared {
     cancel: Arc<AtomicBool>,
 }
 
+impl Shared {
+    /// Free the recycled buffers of the sample type that pictures of `wide` (more than 8 bits)
+    /// do not use.
+    fn drop_unused_pool(&self, wide: bool) {
+        if wide {
+            if let Ok(mut p) = self.pool8.lock() {
+                *p = Vec::new();
+            }
+        } else if let Ok(mut p) = self.pool16.lock() {
+            *p = Vec::new();
+        }
+    }
+}
+
 /// A sample type whose recycled picture buffers live in [`Shared`].
 trait Pooled: Sample {
     fn pool(shared: &Shared) -> &Mutex<Vec<PicState<Self>>>;
@@ -230,6 +244,9 @@ impl Decoder {
     /// being decoded stop at their next macroblock row instead of running to the end.
     pub fn reset(&mut self) {
         self.shared.cancel.store(true, Ordering::Relaxed);
+        if let Some(a) = &self.active_sps {
+            self.shared.drop_unused_pool(a.format().bits > 8);
+        }
         let pool8 = self.shared.pool8.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
         let pool16 = self.shared.pool16.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
         self.shared = Arc::new(Shared { pool8: Mutex::new(pool8), pool16: Mutex::new(pool16), ..Shared::default() });
@@ -546,6 +563,9 @@ impl Decoder {
                 a.width() != sps.width() || a.height() != sps.height() || a.max_dpb_frames() != sps.max_dpb_frames() || a.format() != sps.format()
             }
         };
+        if changed {
+            self.shared.drop_unused_pool(sps.format().bits > 8);
+        }
         if changed && self.active_sps.is_some() {
             let mut outs = Vec::new();
             self.dpb.flush(&mut outs);

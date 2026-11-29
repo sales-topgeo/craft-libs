@@ -6,13 +6,47 @@ use super::common;
 use craft_video::h264::decode::Decoder;
 use std::time::Instant;
 
+/// Split an Annex B stream before every slice NAL that follows another slice (one picture per
+/// chunk, as the decoder limits the pictures one call may produce).
+fn split_pictures(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = vec![];
+    let mut i = 0;
+    let mut prev_slice = false;
+    while i + 4 < data.len() {
+        if data[i..i + 3] == [0, 0, 1] {
+            let t = data[i + 3] & 31;
+            let slice = t == 1 || t == 5;
+            if prev_slice && (slice || matches!(t, 6..=9)) {
+                starts.push(if i > 0 && data[i - 1] == 0 { i - 1 } else { i });
+            }
+            prev_slice = slice || (prev_slice && !matches!(t, 6..=9));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = vec![];
+    let mut from = 0;
+    for s in starts {
+        out.push(&data[from..s]);
+        from = s;
+    }
+    out.push(&data[from..]);
+    out
+}
+
 fn bench(data: &[u8], threads: usize, iters: usize) -> (usize, f64) {
     let mut best = f64::MAX;
     let mut frames = 0;
+    let chunks = split_pictures(data);
     for _ in 0..iters {
         let mut dec = Decoder::with_threads(threads);
         let t0 = Instant::now();
-        frames = dec.decode(data, 0).expect("decode").len() + dec.flush().len();
+        frames = 0;
+        for c in &chunks {
+            frames += dec.decode(c, 0).expect("decode").len();
+        }
+        frames += dec.flush().len();
         best = best.min(t0.elapsed().as_secs_f64());
     }
     (frames, best)
