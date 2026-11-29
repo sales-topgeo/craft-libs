@@ -307,36 +307,45 @@ pub fn level_at_least(requested: u8, needed: u8) -> u8 {
 
 /// Pick the lowest level satisfying frame size, macroblock rate, DPB size and (optionally) bitrate.
 /// `br_factor` is the profile's cpbBrVclFactor / 1000 in thousandths (1000 Baseline/Main, 1250 High,
-/// 3000 High 10). `None` past level 6.2.
-pub fn pick_level(width_mbs: u32, height_mbs: u32, fps: f64, dpb_frames: u32, kbps: Option<u32>, br_factor: u64) -> Option<u8> {
-    // (level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR kbit/s)
-    const LEVELS: [(u8, u64, u64, u64, u64); 19] = [
-        (10, 1485, 99, 396, 64),
-        (11, 3000, 396, 900, 192),
-        (12, 6000, 396, 2376, 384),
-        (13, 11880, 396, 2376, 768),
-        (20, 11880, 396, 2376, 2000),
-        (21, 19800, 792, 4752, 4000),
-        (22, 20250, 1620, 8100, 4000),
-        (30, 40500, 1620, 8100, 10000),
-        (31, 108000, 3600, 18000, 14000),
-        (32, 216000, 5120, 20480, 20000),
-        (40, 245760, 8192, 32768, 20000),
-        (41, 245760, 8192, 32768, 50000),
-        (42, 522240, 8704, 34816, 50000),
-        (50, 589824, 22080, 110400, 135000),
-        (51, 983040, 36864, 184320, 240000),
-        (52, 2073600, 36864, 184320, 240000),
-        (60, 4177920, 139264, 696320, 240000),
-        (61, 8355840, 139264, 696320, 480000),
-        (62, 16711680, 139264, 696320, 800000),
+/// 3000 High 10). `cpb_kbits` is a coded picture buffer size to fit (MaxCPB, Table A-1). `None` past level 6.2.
+pub fn pick_level(
+    width_mbs: u32,
+    height_mbs: u32,
+    fps: f64,
+    dpb_frames: u32,
+    kbps: Option<u32>,
+    cpb_kbits: Option<u32>,
+    br_factor: u64,
+) -> Option<u8> {
+    // (level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR kbit/s, MaxCPB kbit)
+    const LEVELS: [(u8, u64, u64, u64, u64, u64); 19] = [
+        (10, 1485, 99, 396, 64, 175),
+        (11, 3000, 396, 900, 192, 500),
+        (12, 6000, 396, 2376, 384, 1000),
+        (13, 11880, 396, 2376, 768, 2000),
+        (20, 11880, 396, 2376, 2000, 2000),
+        (21, 19800, 792, 4752, 4000, 4000),
+        (22, 20250, 1620, 8100, 4000, 4000),
+        (30, 40500, 1620, 8100, 10000, 10000),
+        (31, 108000, 3600, 18000, 14000, 14000),
+        (32, 216000, 5120, 20480, 20000, 20000),
+        (40, 245760, 8192, 32768, 20000, 25000),
+        (41, 245760, 8192, 32768, 50000, 62500),
+        (42, 522240, 8704, 34816, 50000, 62500),
+        (50, 589824, 22080, 110400, 135000, 135000),
+        (51, 983040, 36864, 184320, 240000, 240000),
+        (52, 2073600, 36864, 184320, 240000, 240000),
+        (60, 4177920, 139264, 696320, 240000, 240000),
+        (61, 8355840, 139264, 696320, 480000, 480000),
+        (62, 16711680, 139264, 696320, 800000, 800000),
     ];
     let fs = (width_mbs * height_mbs) as u64;
     let mbps = (fs as f64 * fps).ceil() as u64;
-    for &(l, max_mbps, max_fs, max_dpb, max_br) in &LEVELS {
+    for &(l, max_mbps, max_fs, max_dpb, max_br, max_cpb) in &LEVELS {
         let br_ok = kbps.is_none_or(|k| (k as u64) * 1000 <= max_br * br_factor);
+        let cpb_ok = cpb_kbits.is_none_or(|b| (b as u64) * 1000 <= max_cpb * br_factor);
         let dim_ok = (width_mbs as u64).pow(2) <= 8 * max_fs && (height_mbs as u64).pow(2) <= 8 * max_fs;
-        if fs <= max_fs && mbps <= max_mbps && fs * dpb_frames as u64 <= max_dpb && br_ok && dim_ok {
+        if fs <= max_fs && mbps <= max_mbps && fs * dpb_frames as u64 <= max_dpb && br_ok && cpb_ok && dim_ok {
             return Some(l);
         }
     }
@@ -350,8 +359,8 @@ mod tests {
     #[test]
     fn pick_level_bounds() {
         // Standard 1080p @ 30fps
-        assert_eq!(pick_level(120, 68, 30.0, 1, None, 1000), Some(40));
+        assert_eq!(pick_level(120, 68, 30.0, 1, None, None, 1000), Some(40));
         // Extreme dimensions exceeding Level 6.2 MaxFS
-        assert_eq!(pick_level(1024, 1024, 30.0, 1, None, 1000), None);
+        assert_eq!(pick_level(1024, 1024, 30.0, 1, None, None, 1000), None);
     }
 }

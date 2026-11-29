@@ -22,26 +22,31 @@ fn noise(w: usize, h: usize, t: usize) -> Yuv {
     Yuv { w, h, y, u, v }
 }
 
-/// A static smooth gradient: cheap at any quality.
-fn gradient(w: usize, h: usize, _t: usize) -> Yuv {
-    let y = (0..w * h).map(|k| (16 + (k % w) * 200 / w + (k / w) * 20 / h) as u8).collect();
+/// A smooth gradient with a little texture, scrolling two pixels per frame: cheap at any quality.
+fn gradient(w: usize, h: usize, t: usize) -> Yuv {
+    let y = (0..w * h).map(|k| (16 + ((k % w) + 2 * t) % w * 200 / w + (k / w) * 20 / h + (k * 7 % 5)) as u8).collect();
     Yuv { w, h, y, u: vec![128; w * h / 4], v: vec![128; w * h / 4] }
 }
 
 /// Bits per frame, in output order.
 fn frame_bits(rate: RateControl, make: fn(usize, usize, usize) -> Yuv) -> Vec<f64> {
+    run(rate, make, SECONDS).0
+}
+
+/// Bits and slice QP of every frame, in output order, for a clip of `seconds`.
+fn run(rate: RateControl, make: fn(usize, usize, usize) -> Yuv, seconds: usize) -> (Vec<f64>, Vec<u8>) {
     let (w, h) = (160usize, 120usize);
     let mut c = EncoderConfig::new(w as u32, h as u32, FPS as u32, 1);
     c.rate = rate;
     let mut enc = Encoder::new(c).unwrap();
-    let mut sizes = Vec::new();
-    for t in 0..FPS * SECONDS {
+    let mut packets = Vec::new();
+    for t in 0..FPS * seconds {
         let f = make(w, h, t);
-        sizes.extend(enc.encode(&f.frame(), t as i64).unwrap().iter().map(|p| p.data.len() as f64 * 8.0));
+        packets.extend(enc.encode(&f.frame(), t as i64).unwrap());
     }
-    sizes.extend(enc.flush().iter().map(|p| p.data.len() as f64 * 8.0));
-    assert_eq!(sizes.len(), FPS * SECONDS);
-    sizes
+    packets.extend(enc.flush());
+    assert_eq!(packets.len(), FPS * seconds);
+    (packets.iter().map(|p| p.data.len() as f64 * 8.0).collect(), packets.iter().map(|p| p.qp).collect())
 }
 
 /// The largest number of kbit in any window of one second (`FPS` frames).
@@ -50,7 +55,11 @@ fn peak_kbps(bits: &[f64]) -> f64 {
 }
 
 fn mean_kbps(bits: &[f64]) -> f64 {
-    bits.iter().sum::<f64>() / 1000.0 / SECONDS as f64
+    mean_kbps_over(bits, SECONDS)
+}
+
+fn mean_kbps_over(bits: &[f64], seconds: usize) -> f64 {
+    bits.iter().sum::<f64>() / 1000.0 / seconds as f64
 }
 
 #[test]
@@ -72,10 +81,28 @@ fn capped_crf_keeps_the_peak_rate_where_plain_crf_exceeds_it() {
 #[test]
 fn capped_crf_leaves_an_easy_clip_to_the_quality() {
     let plain = frame_bits(RateControl::Crf(CRF), gradient);
-    let cap = (mean_kbps(&plain) * 8.0).max(400.0) as u32;
+    // The cap is twice the plain 1 s peak: the VBV must never raise the QP, so the sizes match.
+    let cap = (peak_kbps(&plain) * 2.0).ceil() as u32;
     let capped = frame_bits(RateControl::CappedCrf { crf: CRF, max_kbps: cap, buffer_kbits: None }, gradient);
-    eprintln!("easy clip: cap {cap} kbit/s, plain mean {:.0}, capped mean {:.0}", mean_kbps(&plain), mean_kbps(&capped));
-    assert!(mean_kbps(&capped) < cap as f64 * 0.5);
+    let (p, c) = (plain.iter().sum::<f64>(), capped.iter().sum::<f64>());
+    eprintln!("easy clip: cap {cap} kbit/s, plain peak {:.0}, plain {p:.0} bits, capped {c:.0} bits, ratio {:.5}", peak_kbps(&plain), c / p);
+    assert!((c / p - 1.0).abs() < 0.02, "capped {c:.0} bits against plain {p:.0}");
+}
+
+#[test]
+fn capped_crf_pays_back_an_overshoot_and_may_raise_the_qp_far_above_the_crf() {
+    const LONG: usize = 8;
+    const LOW_CRF: f32 = 10.0;
+    let plain = run(RateControl::Crf(LOW_CRF), noise, 2).0;
+    let cap = (mean_kbps_over(&plain, 2) / 8.0) as u32;
+    let buffer = cap / 4;
+    let (bits, qps) = run(RateControl::CappedCrf { crf: LOW_CRF, max_kbps: cap, buffer_kbits: Some(buffer) }, noise, LONG);
+    let mean = mean_kbps_over(&bits, LONG);
+    let top = *qps.iter().max().unwrap();
+    eprintln!("long run: cap {cap} kbit/s, buffer {buffer} kbit, plain mean {:.0}, capped mean {mean:.0}, max QP {top}", mean_kbps_over(&plain, 2));
+    assert!(mean <= cap as f64 * 1.10, "mean {mean:.0} kbit/s above the {cap} kbit/s cap");
+    // The old loop raised the QP by at most 30 steps above the CRF-derived value.
+    assert!(top as f32 > LOW_CRF + 30.0, "max QP {top}");
 }
 
 #[test]
@@ -92,9 +119,41 @@ fn capped_crf_refuses_bad_inputs() {
         RateControl::CappedCrf { crf: f32::NAN, max_kbps: 1000, buffer_kbits: None },
         RateControl::CappedCrf { crf: 20.0, max_kbps: 0, buffer_kbits: None },
         RateControl::CappedCrf { crf: 20.0, max_kbps: 1000, buffer_kbits: Some(0) },
+        // larger than MaxCPB of every level
+        RateControl::CappedCrf { crf: 20.0, max_kbps: 1000, buffer_kbits: Some(u32::MAX) },
     ] {
         let mut c = EncoderConfig::new(64, 48, 25, 1);
         c.rate = rate;
         assert!(matches!(Encoder::new(c), Err(Error::InvalidConfig(_))), "{rate:?}");
     }
+}
+
+#[test]
+fn capped_crf_is_single_pass_only() {
+    // real statistics, so only the rate control can make the second pass invalid
+    let mut first = EncoderConfig::new(64, 48, 25, 1);
+    first.rate = RateControl::Cbr { kbps: 500 };
+    first.pass = Pass::First;
+    let mut enc = Encoder::new(first).unwrap();
+    for t in 0..4 {
+        enc.encode(&noise(64, 48, t).frame(), t as i64).unwrap();
+    }
+    enc.flush();
+    let stats = enc.pass_stats().unwrap();
+    for pass in [Pass::First, Pass::Second(stats)] {
+        let mut c = EncoderConfig::new(64, 48, 25, 1);
+        c.rate = RateControl::CappedCrf { crf: 20.0, max_kbps: 1000, buffer_kbits: None };
+        c.pass = pass;
+        assert!(matches!(Encoder::new(c), Err(Error::InvalidConfig(_))));
+    }
+}
+
+#[test]
+fn a_large_buffer_raises_the_level() {
+    let level = |buffer| {
+        let mut c = EncoderConfig::new(64, 48, 25, 1);
+        c.rate = RateControl::CappedCrf { crf: 20.0, max_kbps: 1000, buffer_kbits: buffer };
+        Encoder::new(c).unwrap().avcc()[3]
+    };
+    assert!(level(Some(30_000)) > level(None));
 }

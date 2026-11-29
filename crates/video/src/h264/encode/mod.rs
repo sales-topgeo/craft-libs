@@ -105,9 +105,12 @@ pub enum Preset {
 pub enum RateControl {
     /// Constant quality; roughly the QP of P frames (0–51, lower is better).
     Crf(f32),
-    /// Constant quality like [`RateControl::Crf`], with a peak-rate cap: a VBV (a leaky bucket filled at
-    /// `max_kbps`, of `buffer_kbits`, one second (`max_kbps`) by default) raises the QP only when a frame
-    /// would overflow the buffer. Easy content costs what its quality costs; hard content stays under the cap.
+    /// Constant quality like [`RateControl::Crf`], capped by a VBV. The quality comes from `crf`. The VBV is
+    /// a buffer of `buffer_kbits` (default: one second at `max_kbps`) that fills at `max_kbps` and that each
+    /// coded frame drains. The QP rises above the CRF value when a frame would overflow the buffer, and only
+    /// then. The bitrate over any window of T seconds is therefore bounded by `max_kbps` * T + the buffer
+    /// size, up to the error of the frame size prediction. An overshoot is a debt that later frames pay
+    /// back, so the long-run mean also stays at `max_kbps`. Not allowed with [`Pass::First`] or [`Pass::Second`].
     CappedCrf { crf: f32, max_kbps: u32, buffer_kbits: Option<u32> },
     /// Constant bitrate target (1-pass ABR with a 1-second VBV at `kbps`).
     Cbr { kbps: u32 },
@@ -555,6 +558,9 @@ impl<P: Pixel> Core<P> {
             RateControl::CappedCrf { buffer_kbits: Some(0), .. } => {
                 return Err(Error::InvalidConfig("VBV buffer size must be non-zero".into()));
             }
+            RateControl::CappedCrf { .. } if cfg.pass != Pass::Single => {
+                return Err(Error::InvalidConfig("capped CRF is a single-pass mode".into()));
+            }
             RateControl::Cbr { kbps: 0 } => {
                 return Err(Error::InvalidConfig("bitrate must be non-zero".into()));
             }
@@ -566,6 +572,10 @@ impl<P: Pixel> Core<P> {
             }
             _ => {}
         }
+        let cpb_for_level = match cfg.rate {
+            RateControl::CappedCrf { max_kbps, buffer_kbits, .. } => Some(buffer_kbits.unwrap_or(max_kbps)),
+            _ => None,
+        };
         let (kbps_for_level, rc_kind, vbv) = match (&cfg.rate, &cfg.pass) {
             (RateControl::Qp(q), _) => (None, RcKind::Qp((*q).min(51)), (None, None)),
             (RateControl::Crf(c), _) => (Some(crf_level_kbps(*c, qp_min, mbw, mbh, fps)), RcKind::Crf(c.clamp(qp_min, 51.0)), (None, None)),
@@ -596,7 +606,7 @@ impl<P: Pixel> Core<P> {
             Profile::High => 1250,
             Profile::High10 => 3000,
         };
-        let auto = nal::pick_level(mbw as u32, mbh as u32, fps, max_refs as u32, kbps_for_level, br_factor)
+        let auto = nal::pick_level(mbw as u32, mbh as u32, fps, max_refs as u32, kbps_for_level, cpb_for_level, br_factor)
             .ok_or_else(|| Error::InvalidConfig("configuration exceeds H.264 level 6.2 limits".into()))?;
         let level = cfg.level.map_or(auto, |l| nal::level_at_least(l, auto));
         let (profile_idc, constraint) = match cfg.profile {

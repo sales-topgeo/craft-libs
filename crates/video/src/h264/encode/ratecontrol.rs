@@ -117,6 +117,9 @@ pub struct RateControl {
     pub qp_min: f64,
 }
 
+/// The most a capped-CRF buffer may be overdrawn, in buffer sizes.
+const MAX_VBV_DEBT: f64 = 4.0;
+
 impl RateControl {
     pub fn new(kind: RcKind, fps: f64, vbv_maxrate_kbps: Option<u32>, vbv_buf_kbits: Option<u32>) -> Self {
         let max = vbv_maxrate_kbps.map_or(0.0, |k| k as f64 * 1000.0 / fps);
@@ -247,12 +250,17 @@ impl RateControl {
         // VBV: make sure the predicted frame size fits in the buffer.
         if self.vbv_size > 0.0 {
             let fill = self.vbv_fill;
-            for _ in 0..60 {
+            // Capped CRF has no bitrate target to fall back on, so its QP rises until the frame fits (or the
+            // QP is 51); the other modes stop after 60 steps (30 QP) and rely on their own bitrate model.
+            let max_steps = if matches!(self.kind, RcKind::Crf(_)) { usize::MAX } else { 60 };
+            let mut steps = 0;
+            while steps < max_steps {
                 let pred = self.coef[ti] * cplx / qp2qscale(qp);
                 if pred <= fill * 0.8 || qp >= 51.0 {
                     break;
                 }
                 qp += 0.5;
+                steps += 1;
             }
         }
         self.last_q = qp;
@@ -288,8 +296,11 @@ impl RateControl {
         self.frames += 1;
         if self.vbv_size > 0.0 {
             self.vbv_fill = (self.vbv_fill - bits as f64 + self.vbv_max_bits_per_frame).min(self.vbv_size);
-            if self.vbv_fill < 0.0 {
-                self.vbv_fill = 0.0;
+            // Capped CRF keeps an overshoot as a debt that later frames pay back. The debt is bounded, so a cap
+            // that even QP 51 cannot meet does not grow it without limit; the other modes forget it.
+            let floor = if matches!(self.kind, RcKind::Crf(_)) { -MAX_VBV_DEBT * self.vbv_size } else { 0.0 };
+            if self.vbv_fill < floor {
+                self.vbv_fill = floor;
             }
         }
     }
